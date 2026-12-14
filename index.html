@@ -383,11 +383,12 @@
             <div id="pos-catalog-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1 max-h-[68vh] overflow-y-auto pr-1"></div>
           </div>
 
-          <!-- Right Cart -->
-          <div class="md:col-span-5 xl:col-span-4 bg-white rounded-2xl p-5 sm:p-6 border border-stone-200/90 shadow-sm space-y-5 md:sticky md:top-6">
-            <div class="flex items-center justify-between border-b border-stone-100 pb-3">
-              <h2 class="text-lg font-bold text-slate-900">Keranjang Kasir</h2>
-              <button
+          <div class="flex items-center justify-between gap-2 px-1">
+            <div class="min-w-0">
+              <div id="active-user-name" class="text-xs font-bold text-white truncate">Pengguna</div>
+              <div id="sync-indicator" class="text-[11px] text-emerald-300/80 truncate">Menghubungkan...</div>
+            </div>
+            <button
                 type="button"
                 onclick="clearCart()"
                 class="px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-600 hover:bg-stone-100 border border-stone-200 transition cursor-pointer"
@@ -1110,6 +1111,18 @@
     const INITIAL_CAPITAL = 15000000;
     const STORAGE_KEY_STATE = 'minimood_mart_state_v1';
     const STORAGE_KEY_USERS = 'minimood_mart_users_v1';
+    const FIREBASE_DB_URL = 'https://minimood-1-default-rtdb.asia-southeast1.firebasedatabase.app';
+
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyAJw1x5w1JeHvy3ZXpeR9ZBGCWsJ1sbPG4",
+      authDomain: "minimood-1.firebaseapp.com",
+      databaseURL: FIREBASE_DB_URL,
+      projectId: "minimood-1",
+      storageBucket: "minimood-1.firebasestorage.app",
+      messagingSenderId: "884379300829",
+      appId: "1:884379300829:web:b5fb474b41516586f8fc34",
+      measurementId: "G-924HWYM9F2"
+    };
 
     const CATEGORIES = [
       'Semua',
@@ -1163,24 +1176,30 @@
     let searchQuery = '';
     let paymentMethod = 'Tunai';
     let activeReceiptTrx = null;
+    let isApplyingRemoteState = false;
+    let lastRemotePushAt = 0;
 
     // ==================== PERSISTENCE HELPERS ====================
+    function normalizeLoadedState(parsed) {
+      const def = getDefaultStoreState();
+      return {
+        ...def,
+        ...(parsed || {}),
+        products: Array.isArray(parsed?.products) ? parsed.products : def.products,
+        transactions: Array.isArray(parsed?.transactions) ? parsed.transactions : [],
+        expenses: {
+          ...def.expenses,
+          ...((parsed && parsed.expenses) || {})
+        },
+        updatedAt: Number(parsed?.updatedAt) || 0
+      };
+    }
+
     function loadFromStorage() {
       try {
         const savedState = localStorage.getItem(STORAGE_KEY_STATE);
         if (savedState) {
-          const parsed = JSON.parse(savedState);
-          const def = getDefaultStoreState();
-          storeState = {
-            ...def,
-            ...parsed,
-            products: Array.isArray(parsed.products) ? parsed.products : def.products,
-            transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
-            expenses: {
-              ...def.expenses,
-              ...(parsed.expenses || {})
-            }
-          };
+          storeState = normalizeLoadedState(JSON.parse(savedState));
         }
       } catch (err) {
         storeState = getDefaultStoreState();
@@ -1199,11 +1218,81 @@
       }
     }
 
+    function setSyncStatus(label, isError = false) {
+      const syncEl = document.getElementById('sync-indicator');
+      if (!syncEl) return;
+      syncEl.textContent = label;
+      syncEl.className = isError
+        ? 'text-[11px] text-amber-300 truncate'
+        : 'text-[11px] text-emerald-300/80 truncate';
+    }
+
+    async function pushStateToFirebase() {
+      if (isApplyingRemoteState) return;
+      try {
+        storeState.updatedAt = Date.now();
+        lastRemotePushAt = storeState.updatedAt;
+        const endpoint = `${FIREBASE_DB_URL}/minimood_mart/storeState.json`;
+        const res = await fetch(endpoint, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(storeState)
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        setSyncStatus('Tersinkronisasi (Cloud)');
+      } catch (err) {
+        setSyncStatus('Lokal saja (Cek RTDB)', true);
+      }
+    }
+
+    async function pullStateFromFirebase() {
+      try {
+        const endpoint = `${FIREBASE_DB_URL}/minimood_mart/storeState.json`;
+        const res = await fetch(endpoint, { cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const remoteData = await res.json();
+        if (!remoteData || typeof remoteData !== 'object') {
+          await pushStateToFirebase();
+          return;
+        }
+
+        const remoteUpdatedAt = Number(remoteData.updatedAt) || 0;
+        const localUpdatedAt = Number(storeState.updatedAt) || 0;
+
+        if (remoteUpdatedAt > localUpdatedAt && Date.now() - lastRemotePushAt > 800) {
+          isApplyingRemoteState = true;
+          storeState = normalizeLoadedState(remoteData);
+          localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(storeState));
+          if (currentUser) {
+            renderAll();
+          }
+          isApplyingRemoteState = false;
+        } else if (localUpdatedAt > remoteUpdatedAt) {
+          await pushStateToFirebase();
+        }
+        setSyncStatus('Tersinkronisasi (Cloud)');
+      } catch (err) {
+        setSyncStatus('Lokal saja (Cek RTDB)', true);
+      }
+    }
+
+    function startRealtimeSyncLoop() {
+      pullStateFromFirebase();
+      setInterval(() => {
+        pullStateFromFirebase();
+      }, 2500);
+    }
+
     function saveState() {
       try {
+        storeState.updatedAt = Date.now();
         localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(storeState));
-        const syncEl = document.getElementById('sync-indicator');
-        if (syncEl) syncEl.textContent = 'Tersimpan';
+        setSyncStatus('Menyimpan...');
+        pushStateToFirebase();
       } catch (err) {
         showToast('Gagal menyimpan data ke browser.', 'error');
       }
@@ -2561,6 +2650,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       loadFromStorage();
       renderAll();
+      startRealtimeSyncLoop();
     });
   </script>
 </body>
